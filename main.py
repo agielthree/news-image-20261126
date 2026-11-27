@@ -1,280 +1,388 @@
 #!/usr/bin/env python3
-"""The World in One Day - 26 November 2026.
+"""The World in One Day -- 26 November 2026.
 
-Draws a 1024x1024 news poster summing up Thursday 26 November 2026.
-Stdlib + Pillow only, no network, fully deterministic (fixed seed, no
-timestamps, no dict-order dependence). Writes entry.png to
-$MAKEFUN_OUTPUT_DIR (default ./output).
+Pure-stdlib poster renderer. No third-party imports, no system fonts,
+no network access, no timestamps, no random state. Fully deterministic:
+the same run always produces the same bytes.
+
+Writes entry.png (1024x1024 RGB) to $MAKEFUN_OUTPUT_DIR (default ./output).
+
+Text is drawn with a hand-built vector stroke font: every glyph is a list
+of line segments on a 5x7 grid, rasterised by our own line drawer.
+The PNG file is encoded by hand (signature, IHDR, IDAT via zlib, IEND).
 """
 
 import os
+import struct
+import sys
+import zlib
 
-from PIL import Image, ImageDraw, ImageFont
+W = 1024
+H = 1024
 
-W, H = 1024, 1024
+# ---------------------------------------------------------------- colors
+NAVY = (10, 30, 60)        # page background
+NAVY2 = (17, 44, 82)       # story panel background
+NAVY3 = (8, 24, 48)        # dark band
+GOLD = (212, 160, 23)      # accent
+GOLD_LT = (233, 192, 64)   # light accent
+WHITE = (245, 241, 230)    # headline text
+GRAY = (178, 190, 205)     # body text
+RULE = (120, 135, 160)     # hairline
 
-# ---------------------------------------------------------------- palette
-NAVY = (13, 27, 46)
-NAVY2 = (19, 38, 62)
-CARD = (24, 48, 76)
-CARD2 = (28, 56, 88)
-WHITE = (245, 246, 248)
-MUTED = (178, 196, 214)
-GOLD = (232, 184, 68)
-RED = (226, 74, 62)
-AMBER = (240, 150, 48)
-TEAL = (64, 190, 178)
-SKY = (86, 158, 230)
-VIOLET = (158, 124, 224)
-GREEN = (96, 196, 110)
-RULE = (58, 92, 128)
-
-FONT_DIR = "/usr/share/fonts/truetype/dejavu"
-
-
-def font(name, size):
-    path = os.path.join(FONT_DIR, name)
-    try:
-        return ImageFont.truetype(path, size)
-    except Exception:
-        return ImageFont.load_default()
-
-
-SERIF_B = lambda s: font("DejaVuSerif-Bold.ttf", s)
-SANS_B = lambda s: font("DejaVuSans-Bold.ttf", s)
-SANS = lambda s: font("DejaVuSans.ttf", s)
-
-
-def wrap(draw, text, fnt, max_w):
-    """Greedy word wrap returning a list of lines that fit max_w."""
-    words = text.split()
-    lines, cur = [], ""
-    for w in words:
-        trial = (cur + " " + w).strip()
-        if draw.textlength(trial, font=fnt) <= max_w:
-            cur = trial
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def text_block(draw, x, y, lines, fnt, fill, leading=None):
-    if leading is None:
-        leading = int(fnt.size * 1.22)
-    for ln in lines:
-        draw.text((x, y), ln, font=fnt, fill=fill)
-        y += leading
-    return y
-
-
-# ---------------------------------------------------------------- icons
-def icon_flame(d, cx, cy, s, color):
-    # simple flame: layered polygons
-    d.polygon([(cx, cy - s), (cx + s * 0.55, cy - s * 0.1),
-               (cx + s * 0.45, cy + s * 0.45), (cx + s * 0.15, cy + s * 0.62),
-               (cx - s * 0.3, cy + s * 0.62), (cx - s * 0.55, cy + s * 0.2)],
-              fill=color)
-    d.polygon([(cx, cy - s * 0.35), (cx + s * 0.25, cy + s * 0.1),
-               (cx + s * 0.12, cy + s * 0.4), (cx - s * 0.2, cy + s * 0.35)],
-              fill=(255, 214, 90))
-
-
-def icon_drop(d, cx, cy, s, color):
-    d.polygon([(cx, cy - s), (cx + s * 0.7, cy + s * 0.1),
-               (cx + s * 0.55, cy + s * 0.55), (cx - s * 0.55, cy + s * 0.55),
-               (cx - s * 0.7, cy + s * 0.1)], fill=color)
-    d.ellipse([cx - s * 0.55, cy + s * 0.05, cx + s * 0.55, cy + s * 0.95],
-              fill=color)
-
-
-def icon_jet(d, cx, cy, s, color):
-    d.polygon([(cx - s, cy + s * 0.25), (cx + s * 0.2, cy - s * 0.35),
-               (cx + s, cy - s * 0.55), (cx + s * 0.55, cy + s * 0.15),
-               (cx + s * 0.9, cy + s * 0.55), (cx + s * 0.3, cy + s * 0.35),
-               (cx - s * 0.2, cy + s * 0.6)], fill=color)
-
-
-def icon_atom(d, cx, cy, s, color):
-    d.ellipse([cx - s * 0.18, cy - s * 0.18, cx + s * 0.18, cy + s * 0.18],
-              fill=color)
-    for ang in (0, 60, 120):
-        d.arc([cx - s, cy - s * 0.45, cx + s, cy + s * 0.45],
-              start=ang, end=ang + 180, fill=color, width=4)
-
-
-def icon_sat(d, cx, cy, s, color):
-    d.rectangle([cx - s * 0.28, cy - s * 0.2, cx + s * 0.28, cy + s * 0.2],
-                fill=color)
-    d.rectangle([cx - s, cy - s * 0.32, cx - s * 0.34, cy + s * 0.32],
-                outline=color, width=4)
-    d.rectangle([cx + s * 0.34, cy - s * 0.32, cx + s, cy + s * 0.32],
-                outline=color, width=4)
-    d.line([cx - s * 0.34, cy, cx - s, cy], fill=color, width=4)
-    d.line([cx + s * 0.34, cy, cx + s, cy], fill=color, width=4)
-
-
-def icon_globe(d, cx, cy, s, color):
-    d.ellipse([cx - s, cy - s, cx + s, cy + s], outline=color, width=5)
-    d.ellipse([cx - s * 0.45, cy - s, cx + s * 0.45, cy + s],
-              outline=color, width=3)
-    d.line([cx - s, cy, cx + s, cy], fill=color, width=3)
-    d.arc([cx - s, cy - s * 0.55, cx + s, cy + s * 0.55], 0, 180,
-          fill=color, width=3)
-
-
-ICONS = {
-    "flame": icon_flame,
-    "drop": icon_drop,
-    "jet": icon_jet,
-    "atom": icon_atom,
-    "sat": icon_sat,
-    "globe": icon_globe,
+# ------------------------------------------------------- vector stroke font
+# Grid: x 0..4 left to right, y 0..6 top to bottom.
+# Each glyph is a tuple of segments (x1, y1, x2, y2).
+GLYPHS = {
+    "A": ((0, 6, 0, 2), (0, 2, 2, 0), (2, 0, 4, 2), (4, 2, 4, 6), (0, 4, 4, 4)),
+    "B": ((0, 0, 0, 6), (0, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 2), (4, 2, 3, 3),
+          (3, 3, 0, 3), (3, 3, 4, 4), (4, 4, 4, 5), (4, 5, 3, 6), (3, 6, 0, 6)),
+    "C": ((4, 1, 3, 0), (3, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 5), (0, 5, 1, 6),
+          (1, 6, 3, 6), (3, 6, 4, 5)),
+    "D": ((0, 0, 0, 6), (0, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6),
+          (3, 6, 0, 6)),
+    "E": ((0, 0, 0, 6), (0, 0, 4, 0), (0, 3, 3, 3), (0, 6, 4, 6)),
+    "F": ((0, 0, 0, 6), (0, 0, 4, 0), (0, 3, 3, 3)),
+    "G": ((4, 1, 3, 0), (3, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 5), (0, 5, 1, 6),
+          (1, 6, 3, 6), (3, 6, 4, 5), (4, 5, 4, 3), (4, 3, 2, 3)),
+    "H": ((0, 0, 0, 6), (4, 0, 4, 6), (0, 3, 4, 3)),
+    "I": ((0, 0, 4, 0), (2, 0, 2, 6), (0, 6, 4, 6)),
+    "J": ((4, 0, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6), (1, 6, 0, 5), (0, 5, 0, 4)),
+    "K": ((0, 0, 0, 6), (4, 0, 0, 3), (0, 3, 4, 6)),
+    "L": ((0, 0, 0, 6), (0, 6, 4, 6)),
+    "M": ((0, 6, 0, 0), (0, 0, 2, 3), (2, 3, 4, 0), (4, 0, 4, 6)),
+    "N": ((0, 6, 0, 0), (0, 0, 4, 6), (4, 6, 4, 0)),
+    "O": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5), (0, 5, 0, 1), (0, 1, 1, 0)),
+    "P": ((0, 6, 0, 0), (0, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 2), (4, 2, 3, 3),
+          (3, 3, 0, 3)),
+    "Q": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5), (0, 5, 0, 1), (0, 1, 1, 0), (2, 4, 4, 6)),
+    "R": ((0, 6, 0, 0), (0, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 2), (4, 2, 3, 3),
+          (3, 3, 0, 3), (2, 3, 4, 6)),
+    "S": ((4, 1, 3, 0), (3, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 2), (0, 2, 1, 3),
+          (1, 3, 3, 3), (3, 3, 4, 4), (4, 4, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5)),
+    "T": ((0, 0, 4, 0), (2, 0, 2, 6)),
+    "U": ((0, 0, 0, 5), (0, 5, 1, 6), (1, 6, 3, 6), (3, 6, 4, 5), (4, 5, 4, 0)),
+    "V": ((0, 0, 2, 6), (2, 6, 4, 0)),
+    "W": ((0, 0, 1, 6), (1, 6, 2, 3), (2, 3, 3, 6), (3, 6, 4, 0)),
+    "X": ((0, 0, 4, 6), (4, 0, 0, 6)),
+    "Y": ((0, 0, 2, 3), (2, 3, 4, 0), (2, 3, 2, 6)),
+    "Z": ((0, 0, 4, 0), (4, 0, 0, 6), (0, 6, 4, 6)),
+    "0": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5), (0, 5, 0, 1), (0, 1, 1, 0)),
+    "1": ((1, 1, 2, 0), (2, 0, 2, 6), (0, 6, 4, 6)),
+    "2": ((0, 1, 1, 0), (1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 2), (4, 2, 0, 6),
+          (0, 6, 4, 6)),
+    "3": ((0, 0, 4, 0), (4, 0, 4, 2), (1, 3, 4, 3), (4, 3, 4, 6), (0, 6, 4, 6)),
+    "4": ((0, 0, 0, 3), (0, 3, 4, 3), (3, 0, 3, 6)),
+    "5": ((4, 0, 0, 0), (0, 0, 0, 3), (0, 3, 3, 3), (3, 3, 4, 4), (4, 4, 4, 5),
+          (4, 5, 3, 6), (3, 6, 0, 6)),
+    "6": ((3, 0, 1, 0), (1, 0, 0, 2), (0, 2, 0, 5), (0, 5, 1, 6), (1, 6, 3, 6),
+          (3, 6, 4, 5), (4, 5, 4, 3), (4, 3, 3, 3), (3, 3, 1, 3), (1, 3, 0, 4)),
+    "7": ((0, 0, 4, 0), (4, 0, 1, 6)),
+    "8": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5), (0, 5, 0, 1), (0, 1, 1, 0), (0, 3, 4, 3)),
+    "9": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6),
+          (1, 6, 0, 5), (0, 5, 0, 4), (0, 4, 1, 3), (1, 3, 4, 3)),
+    " ": (),
+    ".": ((2, 6, 2, 6),),
+    ",": ((2, 5, 2, 6), (2, 6, 1, 6)),
+    ":": ((2, 1, 2, 1), (2, 5, 2, 5)),
+    ";": ((2, 1, 2, 1), (2, 5, 2, 6), (2, 6, 1, 6)),
+    "'": ((2, 0, 2, 2),),
+    "\u2019": ((2, 0, 2, 2),),
+    "!": ((2, 0, 2, 4), (2, 6, 2, 6)),
+    "?": ((1, 0, 3, 0), (3, 0, 4, 1), (4, 1, 4, 2), (4, 2, 3, 3), (2, 3, 2, 4),
+          (2, 6, 2, 6)),
+    "-": ((0, 3, 4, 3),),
+    "\u2013": ((0, 3, 4, 3),),
+    "\u2014": ((0, 3, 4, 3),),
+    "\u2022": ((1, 2, 3, 2), (1, 3, 3, 3), (1, 4, 3, 4)),
+    "/": ((4, 0, 0, 6),),
+    "(": ((3, 0, 2, 1), (2, 1, 2, 5), (2, 5, 3, 6)),
+    ")": ((1, 0, 2, 1), (2, 1, 2, 5), (2, 5, 1, 6)),
+    "%": ((4, 0, 0, 6), (0, 1, 2, 1), (0, 2, 2, 2), (2, 4, 4, 4), (2, 5, 4, 5)),
+    "$": ((2, 0, 2, 6), (4, 1, 3, 0), (3, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 2),
+          (0, 2, 1, 3), (1, 3, 3, 3), (3, 3, 4, 4), (4, 4, 4, 5), (4, 5, 3, 6),
+          (3, 6, 1, 6), (1, 6, 0, 5)),
+    "+": ((2, 1, 2, 5), (0, 3, 4, 3)),
+    "&": ((4, 0, 3, 0), (3, 0, 2, 1), (2, 1, 2, 2), (2, 2, 3, 3), (3, 3, 4, 4),
+          (4, 4, 4, 5), (4, 5, 3, 6), (3, 6, 1, 6), (1, 6, 0, 5), (0, 5, 0, 4),
+          (0, 4, 1, 3), (1, 3, 2, 3)),
+    "=": ((0, 2, 4, 2), (0, 4, 4, 4)),
+    '"': ((1, 0, 1, 2), (3, 0, 3, 2)),
+    "_": ((0, 6, 4, 6),),
+    "[": ((3, 0, 1, 0), (1, 0, 1, 6), (1, 6, 3, 6)),
+    "]": ((1, 0, 3, 0), (3, 0, 3, 6), (3, 6, 1, 6)),
+    "<": ((4, 1, 1, 3), (1, 3, 4, 5)),
+    ">": ((0, 1, 3, 3), (3, 3, 0, 5)),
+    "*": ((2, 0, 2, 6), (0, 2, 4, 4), (4, 2, 0, 4)),
+    "#": ((1, 0, 1, 6), (3, 0, 3, 6), (0, 2, 4, 2), (0, 4, 4, 4)),
 }
 
+# Glyph metrics: 5 units wide, 7 units tall, 1 unit gap between glyphs.
+GW, GH, GAP = 5, 7, 1
 
-# ---------------------------------------------------------------- poster
-def draw_poster():
-    img = Image.new("RGB", (W, H), NAVY)
-    d = ImageDraw.Draw(img)
 
-    # subtle vertical banding for depth
-    for i in range(0, H, 4):
-        shade = 13 + (i % 8 == 0) * 1
-        d.line([(0, i), (W, i)], fill=(shade, 27, 46))
+def text_width(text, scale):
+    """Pixel width of text at the given scale (no trailing gap)."""
+    if not text:
+        return 0
+    return len(text) * (GW + GAP) * scale - GAP * scale
 
-    mx = 28  # margin
 
-    # ---- masthead
-    title = "THE WORLD IN ONE DAY"
-    tf = SERIF_B(46)
-    d.text((mx, 30), title, font=tf, fill=WHITE)
-    tw = d.textlength(title, font=tf)
-    d.text((mx + tw + 18, 42), "26 NOV 2026", font=SANS_B(26), fill=GOLD)
-    d.line([(mx, 108), (W - mx, 108)], fill=RULE, width=3)
-    d.text((mx, 116), "THURSDAY  \u2022  SIX STORIES THAT SHAPED THE DAY",
-           font=SANS_B(17), fill=MUTED)
+def wrap_text(text, scale, max_w):
+    """Greedy word wrap. Returns a list of lines that fit max_w pixels."""
+    lines = []
+    for para in text.split("\n"):
+        words = para.split(" ")
+        cur = ""
+        for word in words:
+            trial = word if not cur else cur + " " + word
+            if text_width(trial, scale) <= max_w or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+    return lines
 
-    # ---- lead story: US tariffs
-    lx, ly, lw, lh = mx, 148, W - 2 * mx, 268
-    d.rounded_rectangle([lx, ly, lx + lw, ly + lh], radius=14, fill=NAVY2,
-                        outline=RULE, width=2)
-    d.rounded_rectangle([lx, ly, lx + lw, ly + 8], radius=4, fill=GOLD)
-    # left text
-    tx = lx + 26
-    d.text((tx, ly + 22), "TRADE  \u2022  WASHINGTON", font=SANS_B(17), fill=GOLD)
-    head = "AMERICA'S NEW TARIFF SHOCK"
-    hf = SANS_B(40)
-    text_block(d, tx, ly + 52, wrap(d, head, hf, 560), hf, WHITE, leading=46)
-    body = ("The Trump administration proposes levies on 14 trading "
-            "partners \u2014 China, the EU, Japan and India in the firing "
-            "line \u2014 in the biggest tariff move of the year.")
-    bf = SANS(20)
-    text_block(d, tx, ly + 158, wrap(d, body, bf, 560), bf, MUTED, leading=27)
-    # right graphic: big 14 + partner chips + rising bars
-    gx = lx + lw - 380
-    d.text((gx, ly + 26), "14", font=SANS_B(100), fill=GOLD)
-    d.text((gx + 138, ly + 56), "TRADING\nPARTNERS", font=SANS_B(22),
-           fill=WHITE, spacing=4)
-    partners = ["CHINA", "EU", "JAPAN", "INDIA"]
-    px = gx
-    for p in partners:
-        pf = SANS_B(15)
-        pw = d.textlength(p, font=pf) + 18
-        d.rounded_rectangle([px, ly + 178, px + pw, ly + 206], radius=10,
-                            outline=GOLD, width=2)
-        d.text((px + 9, ly + 183), p, font=pf, fill=GOLD)
-        px += pw + 10
-    # rising bars
-    bx, by = gx, ly + 226
-    heights = [14, 22, 30, 40]
-    for i, hgt in enumerate(heights):
-        x0 = bx + i * 34
-        d.rectangle([x0, by + 40 - hgt, x0 + 22, by + 40], fill=RED)
-    d.line([(bx - 4, by + 44), (bx + 140, by + 44)], fill=RULE, width=2)
+# ------------------------------------------------------------------ canvas
+class Canvas:
+    def __init__(self, w, h, bg):
+        self.w = w
+        self.h = h
+        self.buf = bytearray(w * h * 3)
+        self.fill_rect(0, 0, w, h, bg)
 
-    # ---- grid: 5 stories + numbers box
-    gy = 434
-    gw = (W - 2 * mx - 2 * 14) // 3
-    gh = 252
-    gap = 14
+    def _off(self, x, y):
+        return (y * self.w + x) * 3
 
-    stories = [
-        ("MIDDLE EAST \u2022 ENERGY", "Houthis hit Saudi refinery",
-         "Yemen's Houthis claim strikes on Saudi ports and the Ras Tanura "
-         "refinery. Brent crude tops $94 a barrel.", "drop", RED),
-        ("DISASTER \u2022 EGYPT", "31 killed in Cairo tanker fire",
-         "A fuel tanker overturned and burst into flames on Cairo's ring "
-         "road; 21 more people were injured.", "flame", AMBER),
-        ("WAR \u2022 UKRAINE", "Ukraine hits Russian airbase",
-         "Kyiv says it damaged five jets \u2014 three MiG-31s and two "
-         "Su-34s \u2014 at Savasleyka airfield.", "jet", SKY),
-        ("NORTH KOREA", "Kim: widen tactical nukes",
-         "Kim Jong Un orders tactical nuclear weapons deployed across "
-         "more domains, state media reports.", "atom", VIOLET),
-        ("SPACE \u2022 CHINA", "First Pakistani in orbit",
-         "Muhammad Zeeshan Ali boards China's Tiangong station aboard "
-         "Shenzhou-24 \u2014 the first foreign national there.", "sat",
-         TEAL),
-    ]
+    def set_px(self, x, y, color):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            o = self._off(x, y)
+            self.buf[o] = color[0]
+            self.buf[o + 1] = color[1]
+            self.buf[o + 2] = color[2]
 
-    def panel(cx, cy, kicker, headline, body, icon, color):
-        d.rounded_rectangle([cx, cy, cx + gw, cy + gh], radius=12, fill=CARD,
-                            outline=RULE, width=1)
-        d.rounded_rectangle([cx, cy, cx + gw, cy + 6], radius=3, fill=color)
-        ICONS[icon](d, cx + 34, cy + 52, 22, color)
-        d.text((cx + 66, cy + 38), kicker, font=SANS_B(14), fill=color)
-        hf2 = SANS_B(23)
-        y = text_block(d, cx + 20, cy + 84,
-                       wrap(d, headline, hf2, gw - 40), hf2, WHITE, leading=28)
-        bf2 = SANS(16)
-        text_block(d, cx + 20, y + 8, wrap(d, body, bf2, gw - 40), bf2,
-                   MUTED, leading=21)
+    def fill_rect(self, x, y, w, h, color):
+        x0 = max(0, x)
+        y0 = max(0, y)
+        x1 = min(self.w, x + w)
+        y1 = min(self.h, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        row = bytes(color) * (x1 - x0)
+        for yy in range(y0, y1):
+            o = self._off(x0, yy)
+            self.buf[o:o + len(row)] = row
 
-    for i, s in enumerate(stories):
-        row, col = divmod(i, 3)
-        panel(mx + col * (gw + gap), gy + row * (gh + gap), *s)
+    def fill_square(self, cx, cy, t, color):
+        # t x t square centred on (cx, cy); t == 1 is a single pixel.
+        half = t // 2
+        self.fill_rect(cx - half, cy - half, t, t, color)
 
-    # numbers box (last cell, row 1 col 2)
-    nx = mx + 2 * (gw + gap)
-    ny = gy + (gh + gap)
-    d.rounded_rectangle([nx, ny, nx + gw, ny + gh], radius=12, fill=CARD2,
-                        outline=GOLD, width=2)
-    d.text((nx + 20, ny + 18), "THE DAY IN NUMBERS", font=SANS_B(15),
-           fill=GOLD)
-    nums = [
-        ("14", "partners face US tariffs"),
-        ("$94", "Brent crude a barrel"),
-        ("5", "jets damaged at Savasleyka"),
-        ("1M", "satellites OK'd for SpaceX"),
-        ("13", "miners trapped in Indonesia"),
-    ]
-    yy = ny + 48
-    for val, label in nums:
-        d.text((nx + 20, yy), val, font=SANS_B(20), fill=WHITE)
-        d.text((nx + 92, yy + 3), label, font=SANS(15), fill=MUTED)
-        yy += 38
+    def draw_line(self, x0, y0, x1, y1, t, color):
+        # Integer interpolation along the dominant axis; a thick dot at
+        # every step. Handles zero-length segments (a single dot).
+        dx = x1 - x0
+        dy = y1 - y0
+        steps = max(abs(dx), abs(dy))
+        if steps == 0:
+            self.fill_square(x0, y0, t, color)
+            return
+        for i in range(steps + 1):
+            px = x0 + (dx * i) // steps
+            py = y0 + (dy * i) // steps
+            self.fill_square(px, py, t, color)
 
-    # ---- footer
-    d.line([(mx, 986), (W - mx, 986)], fill=RULE, width=2)
-    d.text((mx, 994),
-           "All facts from reports published on 26 November 2026  \u2022  "
-           "Poster drawn entirely in code",
-           font=SANS(14), fill=MUTED)
-    return img
+    def hline(self, x0, x1, y, t, color):
+        self.fill_rect(x0, y - t // 2, x1 - x0, t, color)
+
+    def vline(self, x, y0, y1, t, color):
+        self.fill_rect(x - t // 2, y0, t, y1 - y0, color)
+
+    def rect_outline(self, x, y, w, h, t, color):
+        self.fill_rect(x, y, w, t, color)
+        self.fill_rect(x, y + h - t, w, t, color)
+        self.fill_rect(x, y, t, h, color)
+        self.fill_rect(x + w - t, y, t, h, color)
+
+
+# -------------------------------------------------------------- text engine
+def _thick(scale):
+    # Stroke thickness grows with scale; small text stays 1px.
+    return max(1, (scale + 1) // 2)
+
+
+def draw_char(cv, x, y, ch, scale, color, thick=None):
+    """Draw one glyph with its top-left at (x, y). Returns advance in px."""
+    if thick is None:
+        thick = _thick(scale)
+    segs = GLYPHS.get(ch.upper(), GLYPHS.get(ch, ()))
+    for (gx1, gy1, gx2, gy2) in segs:
+        cv.draw_line(x + gx1 * scale, y + gy1 * scale,
+                     x + gx2 * scale, y + gy2 * scale, thick, color)
+    return (GW + GAP) * scale
+
+
+def draw_text(cv, x, y, text, scale, color, thick=None):
+    """Draw text left-aligned starting at (x, y). Returns width in px."""
+    cx = x
+    for ch in text:
+        cx += draw_char(cv, cx, y, ch, scale, color, thick)
+    return cx - x - (GAP * scale if text else 0)
+
+
+def draw_text_centered(cv, cx, y, text, scale, color, thick=None):
+    w = text_width(text, scale)
+    draw_text(cv, cx - w // 2, y, text, scale, color, thick)
+    return w
+
+
+def draw_text_block(cv, x, y, text, scale, color, max_w, thick=None,
+                    line_gap=4):
+    """Word-wrapped left-aligned block. Returns the y after the last line."""
+    lines = wrap_text(text, scale, max_w)
+    lh = GH * scale + line_gap
+    for i, line in enumerate(lines):
+        draw_text(cv, x, y + i * lh, line, scale, color, thick)
+    return y + len(lines) * lh
+
+# -------------------------------------------------------------- PNG encoder
+def _chunk(tag, data):
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def encode_png(cv):
+    raw = bytearray()
+    stride = cv.w * 3
+    for y in range(cv.h):
+        raw.append(0)  # filter: none
+        raw += cv.buf[y * stride:(y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _chunk(b"IEND", b""))
+
+
+# ------------------------------------------------------------------ layout
+def draw_masthead(cv):
+    cv.fill_rect(0, 0, W, 8, GOLD)
+    draw_text_centered(cv, W // 2, 30, "THE WORLD IN ONE DAY", 6, WHITE)
+    cv.hline(40, 984, 86, 3, GOLD)
+    draw_text_centered(cv, W // 2, 100, "26 NOV 2026 \u2022 THURSDAY", 3, GOLD)
+    draw_text_centered(cv, W // 2, 128, "SIX STORIES THAT SHAPED THE DAY", 2, GRAY)
+    cv.hline(40, 984, 152, 2, RULE)
+
+
+def draw_lead(cv):
+    # LEAD tag
+    cv.fill_rect(40, 168, 74, 26, GOLD)
+    draw_text(cv, 54, 174, "LEAD", 2, NAVY)
+    # Headline, two lines
+    draw_text(cv, 40, 206, "AMERICA'S NEW", 5, WHITE)
+    draw_text(cv, 40, 248, "TARIFF SHOCK", 5, WHITE)
+    # Sub-headline
+    draw_text_block(cv, 40, 296, "TRUMP PROPOSES TARIFFS ON 14 TRADING PARTNERS",
+                    2, GRAY, 620, line_gap=4)
+    # Rising bars: China, EU, Japan, India
+    labels = ("CHINA", "EU", "JAPAN", "INDIA")
+    heights = (70, 100, 130, 160)
+    base = 330
+    for i in range(4):
+        bx = 702 + i * 77
+        cv.fill_rect(bx, base - heights[i], 50, heights[i], GOLD)
+        cv.fill_rect(bx, base - heights[i], 50, 4, GOLD_LT)
+        draw_text_centered(cv, bx + 25, 338, labels[i], 2, WHITE)
+    # Rising arrow above the bars
+    cv.draw_line(710, 280, 968, 140, 3, GOLD_LT)
+    cv.draw_line(968, 140, 946, 146, 3, GOLD_LT)
+    cv.draw_line(968, 140, 960, 162, 3, GOLD_LT)
+    cv.hline(40, 984, 366, 2, GOLD)
+
+
+STORIES = (
+    ("01", "HOUTHIS CLAIM STRIKE ON SAUDI PORT AND RAS TANURA REFINERY",
+     "BRENT CRUDE TOPS $94 A BARREL AS MARKETS WEIGH SUPPLY RISK"),
+    ("02", "31 KILLED AS FUEL TANKER OVERTURNS AND BURNS IN CAIRO",
+     "21 INJURED IN BLAZE ON THE CAPITAL'S RING ROAD"),
+    ("03", "UKRAINE CLAIMS FIVE JETS DESTROYED AT SAVASLEYKA AIRBASE",
+     "3 MIG-31 AND 2 SU-34 HIT IN STRIKE ON RUSSIAN BASE"),
+    ("04", "KIM JONG UN ORDERS EXPANSION OF TACTICAL NUCLEAR WEAPONS",
+     "NORTH KOREA TO WIDEN DEPLOYMENT OF BATTLEFIELD ARSENAL"),
+    ("05", "PAKISTAN'S FIRST ASTRONAUT RIDES SHENZHOU-24 TO TIANGONG",
+     "MUHAMMAD ZEESHAN ALI BECOMES FIRST PAKISTANI IN SPACE"),
+)
+
+
+def draw_stories(cv):
+    y = 380
+    for num, head, body in STORIES:
+        cv.fill_rect(40, y, 944, 74, NAVY2)
+        draw_text(cv, 58, y + 23, num, 4, GOLD)
+        cv.vline(128, y + 12, y + 62, 2, GOLD)
+        draw_text_block(cv, 148, y + 13, head, 2, WHITE, 820, line_gap=4)
+        draw_text_block(cv, 148, y + 40, body, 2, GRAY, 820, thick=1,
+                        line_gap=4)
+        y += 82
+
+
+def draw_numbers(cv):
+    cv.rect_outline(40, 796, 944, 124, 3, GOLD)
+    draw_text_centered(cv, W // 2, 810, "THE DAY IN NUMBERS", 3, GOLD)
+    cells = (
+        ("14", "TRADING PARTNERS"),
+        ("$94", "BRENT CRUDE"),
+        ("5", "JETS DESTROYED"),
+        ("1M", "SATELLITES OK'D FOR SPACEX"),
+        ("13", "MINERS TRAPPED IN INDONESIA"),
+    )
+    cw = 944 // 5
+    for i in range(5):
+        cx = 40 + i * cw + cw // 2
+        if i:
+            cv.vline(40 + i * cw, 846, 912, 1, GOLD)
+        big, label = cells[i]
+        draw_text_centered(cv, cx, 846, big, 4, WHITE)
+        lines = wrap_text(label, 2, cw - 8)
+        ly = 882
+        for line in lines:
+            draw_text_centered(cv, cx, ly, line, 2, GRAY, thick=1)
+            ly += 18
+
+
+def draw_footer(cv):
+    draw_text_centered(cv, W // 2, 938,
+                       "COMPILED FROM PUBLIC NEWS REPORTS \u2022 26 NOV 2026",
+                       2, GRAY, thick=1)
+    cv.fill_rect(0, 1016, W, 8, GOLD)
+
+
+def build_poster():
+    cv = Canvas(W, H, NAVY)
+    draw_masthead(cv)
+    draw_lead(cv)
+    draw_stories(cv)
+    draw_numbers(cv)
+    draw_footer(cv)
+    return cv
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "./output")
     os.makedirs(out_dir, exist_ok=True)
-    img = draw_poster()
     path = os.path.join(out_dir, "entry.png")
-    img.save(path, format="PNG", optimize=True)
-    print("wrote", path, img.size)
+    data = encode_png(build_poster())
+    with open(path, "wb") as f:
+        f.write(data)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
