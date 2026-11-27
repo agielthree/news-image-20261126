@@ -37,7 +37,7 @@ def font(name, size):
     try:
         return ImageFont.truetype(path, size)
     except Exception:
-        return ImageFont.load_default(size)
+        return ImageFont.load_default()
 
 
 SERIF_B = lambda s: font("DejaVuSerif-Bold.ttf", s)
